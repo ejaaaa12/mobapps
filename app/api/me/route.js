@@ -3,9 +3,13 @@ import { cookies } from 'next/headers';
 import { jwtVerify } from 'jose';
 import { supabase } from '@/lib/supabase';
 
-const secretKey = new TextEncoder().encode(
-  process.env.JWT_SECRET || 'mobcom-lab-secret-key-2026'
-);
+function getSecretKey() {
+  const secret = process.env.JWT_SECRET;
+  if (!secret) {
+    throw new Error('JWT_SECRET belum dikonfigurasi');
+  }
+  return new TextEncoder().encode(secret);
+}
 
 export async function GET() {
   try {
@@ -16,7 +20,7 @@ export async function GET() {
       return NextResponse.json({ error: 'Belum login' }, { status: 401 });
     }
 
-    const { payload } = await jwtVerify(token, secretKey);
+    const { payload } = await jwtVerify(token, getSecretKey());
 
     // Ambil data terbaru dari tabel users berdasarkan NIM di token
     const { data: user, error } = await supabase
