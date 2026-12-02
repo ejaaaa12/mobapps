@@ -3,36 +3,125 @@
 import { useState, useEffect, useRef } from 'react';
 import { Html5Qrcode } from 'html5-qrcode';
 import { supabase } from '@/lib/supabase';
-
-// Rumus Haversine untuk menghitung jarak koordinat GPS (dalam meter)
-function calculateDistanceMeters(lat1, lon1, lat2, lon2) {
-  const R = 6371e3; // Radius bumi dalam meter
-  const toRad = (deg) => (deg * Math.PI) / 180;
-  const dLat = toRad(lat2 - lat1);
-  const dLon = toRad(lon2 - lon1);
-  const a =
-    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-    Math.cos(toRad(lat1)) *
-      Math.cos(toRad(lat2)) *
-      Math.sin(dLon / 2) *
-      Math.sin(dLon / 2);
-  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-  return R * c;
-}
+import { TULT_COORDS, checkLocationWithinTULT } from '@/lib/locationConfig';
 
 export default function AttendanceScanner({ user, onSuccess, onClose }) {
-  const [step, setStep] = useState('PERMISSION'); // PERMISSION | SCAN_QR | SELFIE | SUBMITTING | DONE
+  // CHOICE | PERMISSION | SCAN_QR | SELFIE | LEAVE_FORM | SUBMITTING | DONE
+  const [step, setStep] = useState('CHOICE');
   const [coords, setCoords] = useState(null);
   const [distance, setDistance] = useState(0);
   const [matchedEvent, setMatchedEvent] = useState(null);
   const [errorMsg, setErrorMsg] = useState('');
+
+  // State khusus untuk Izin / Sakit
+  const [leaveStatus, setLeaveStatus] = useState('IZIN'); // 'IZIN' | 'SAKIT'
+  const [activeEvents, setActiveEvents] = useState([]);
+  const [selectedEventId, setSelectedEventId] = useState('');
+  const [reason, setReason] = useState('');
+  const [loadingEvents, setLoadingEvents] = useState(false);
 
   const qrScannerRef = useRef(null);
   const videoRef = useRef(null);
   const canvasRef = useRef(null);
   const streamRef = useRef(null);
 
-  // Langkah 1: Minta izin Lokasi GPS
+  // Buka Form Izin / Sakit & muat daftar agenda aktif
+  const openLeaveForm = async (type) => {
+    setErrorMsg('');
+    setLeaveStatus(type);
+    setStep('LEAVE_FORM');
+    setLoadingEvents(true);
+
+    try {
+      const nowIso = new Date().toISOString();
+      const { data, error } = await supabase
+        .from('events')
+        .select('id, title, qr_expires_at')
+        .gte('qr_expires_at', nowIso)
+        .order('qr_expires_at', { ascending: true });
+
+      if (error) throw error;
+      setActiveEvents(data || []);
+      if (data && data.length > 0) {
+        setSelectedEventId(data[0].id);
+      }
+    } catch {
+      setErrorMsg('Gagal memuat daftar agenda aktif.');
+    } finally {
+      setLoadingEvents(false);
+    }
+  };
+
+  // Kirim pengajuan Izin / Sakit tanpa scan QR
+  const submitLeaveRequest = async (e) => {
+    e.preventDefault();
+    setErrorMsg('');
+
+    if (!selectedEventId) {
+      setErrorMsg('Pilih agenda/event terlebih dahulu.');
+      return;
+    }
+    if (!reason.trim()) {
+      setErrorMsg('Harap isi keterangan atau alasan ketidakhadiran.');
+      return;
+    }
+
+    setStep('SUBMITTING');
+
+    const saveLeaveData = async (lat = null, lng = null, dist = null) => {
+      try {
+        const chosenEvent = activeEvents.find((ev) => ev.id === selectedEventId);
+
+        const { error: insertError } = await supabase.from('attendances').insert({
+          event_id: selectedEventId,
+          user_id: user.id,
+          user_lat: lat,
+          user_lng: lng,
+          distance_meters: dist,
+          selfie_url: null,
+          status: leaveStatus,
+          reason: reason.trim(),
+        });
+
+        if (insertError) {
+          if (insertError.code === '23505') {
+            throw new Error('Kamu sudah mengisi absensi/izin untuk agenda ini.');
+          }
+          throw insertError;
+        }
+
+        setMatchedEvent(chosenEvent || { title: 'Agenda Lab' });
+        setStep('DONE');
+        if (onSuccess) onSuccess();
+      } catch (err) {
+        setErrorMsg(err.message || 'Gagal mengirim pengajuan izin/sakit.');
+        setStep('LEAVE_FORM');
+      }
+    };
+
+    // Ambil GPS opsional untuk mencatat lokasi pengajuan izin/sakit
+    if (navigator.geolocation) {
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          const check = checkLocationWithinTULT(
+            pos.coords.latitude,
+            pos.coords.longitude
+          );
+          saveLeaveData(
+            pos.coords.latitude,
+            pos.coords.longitude,
+            check.distance
+          );
+        },
+        () => saveLeaveData(null, null, null),
+        { enableHighAccuracy: true, timeout: 5000 }
+      );
+    } else {
+      saveLeaveData(null, null, null);
+    }
+  };
+
+  // Langkah 1 (Mode Hadir): Minta izin Lokasi GPS & Kunci Radius 100m TULT
   const requestLocationAndStartScan = () => {
     setErrorMsg('');
     if (!navigator.geolocation) {
@@ -42,10 +131,22 @@ export default function AttendanceScanner({ user, onSuccess, onClose }) {
 
     navigator.geolocation.getCurrentPosition(
       (position) => {
-        setCoords({
-          lat: position.coords.latitude,
-          lng: position.coords.longitude,
-        });
+        const userLat = position.coords.latitude;
+        const userLng = position.coords.longitude;
+        const { distance: dist, isAllowed, maxRadius } = checkLocationWithinTULT(
+          userLat,
+          userLng
+        );
+
+        if (!isAllowed) {
+          setErrorMsg(
+            `Lokasi di luar jangkauan! Jarak kamu ${dist}m dari ${TULT_COORDS.name} (maksimal ${maxRadius}m).`
+          );
+          return;
+        }
+
+        setCoords({ lat: userLat, lng: userLng });
+        setDistance(dist);
         setStep('SCAN_QR');
       },
       () => {
@@ -57,7 +158,7 @@ export default function AttendanceScanner({ user, onSuccess, onClose }) {
     );
   };
 
-  // Langkah 2: Jalankan Kamera Belakang untuk Scan QR
+  // Langkah 2 (Mode Hadir): Jalankan Kamera Belakang untuk Scan QR
   useEffect(() => {
     if (step !== 'SCAN_QR') return;
 
@@ -69,7 +170,6 @@ export default function AttendanceScanner({ user, onSuccess, onClose }) {
         { facingMode: 'environment' },
         { fps: 10, qrbox: { width: 240, height: 240 } },
         async (decodedText) => {
-          // Hentikan scanner segera setelah QR terbaca
           await html5QrCode.stop();
           await validateQrAndLocation(decodedText);
         },
@@ -86,7 +186,7 @@ export default function AttendanceScanner({ user, onSuccess, onClose }) {
     };
   }, [step]);
 
-  // Validasi Token QR & Jarak Geofencing
+  // Validasi Token QR & Jarak Terkunci ke TULT (Maks 100m)
   const validateQrAndLocation = async (qrToken) => {
     try {
       const { data: event, error } = await supabase
@@ -101,42 +201,35 @@ export default function AttendanceScanner({ user, onSuccess, onClose }) {
         return;
       }
 
-      // Cek apakah QR sudah kadaluarsa
       if (new Date(event.qr_expires_at) < new Date()) {
         setErrorMsg('QR Code absensi sudah kadaluarsa.');
         setStep('PERMISSION');
         return;
       }
 
-      // Hitung jarak posisi asisten dengan lokasi rapat
-      const dist = calculateDistanceMeters(
+      const { distance: dist, isAllowed, maxRadius } = checkLocationWithinTULT(
         coords.lat,
-        coords.lng,
-        event.target_lat,
-        event.target_lng
+        coords.lng
       );
 
-      if (dist > event.radius_meters) {
+      if (!isAllowed) {
         setErrorMsg(
-          `Kamu berada di luar area absen (${Math.round(
-            dist
-          )}m dari lokasi, maksimal ${event.radius_meters}m).`
+          `Kamu berada di luar area TULT (${dist}m dari TULT, maksimal ${maxRadius}m).`
         );
         setStep('PERMISSION');
         return;
       }
 
-      // Lolos validasi QR & GPS -> Lanjut ke Selfie Kamera Depan
       setDistance(dist);
       setMatchedEvent(event);
       setStep('SELFIE');
-    } catch (err) {
+    } catch {
       setErrorMsg('Terjadi kesalahan saat memvalidasi QR.');
       setStep('PERMISSION');
     }
   };
 
-  // Langkah 3: Nyalakan Kamera Depan untuk Verifikasi Selfie
+  // Langkah 3 (Mode Hadir): Nyalakan Kamera Depan untuk Verifikasi Selfie
   useEffect(() => {
     if (step !== 'SELFIE') return;
 
@@ -157,7 +250,7 @@ export default function AttendanceScanner({ user, onSuccess, onClose }) {
     };
   }, [step]);
 
-  // Jepret Selfie dari Video Canvas & Kirim Absensi ke Supabase
+  // Jepret Selfie & Kirim Absensi Hadir ke Supabase
   const captureAndSubmitAttendance = async () => {
     if (!videoRef.current || !canvasRef.current) return;
     setStep('SUBMITTING');
@@ -169,15 +262,12 @@ export default function AttendanceScanner({ user, onSuccess, onClose }) {
       canvas.height = video.videoHeight || 640;
 
       const ctx = canvas.getContext('2d');
-      // Mirror horizontal agar hasil selfie natural
       ctx.translate(canvas.width, 0);
       ctx.scale(-1, 1);
       ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
 
-      // Matikan kamera depan
       streamRef.current?.getTracks().forEach((track) => track.stop());
 
-      // Convert canvas ke Blob JPG
       const blob = await new Promise((resolve) =>
         canvas.toBlob(resolve, 'image/jpeg', 0.8)
       );
@@ -193,7 +283,6 @@ export default function AttendanceScanner({ user, onSuccess, onClose }) {
         .from('selfies')
         .getPublicUrl(fileName);
 
-      // Simpan data absensi ke tabel attendances (memicu realtime di layar Admin)
       const { error: insertError } = await supabase.from('attendances').insert({
         event_id: matchedEvent.id,
         user_id: user.id,
@@ -202,6 +291,7 @@ export default function AttendanceScanner({ user, onSuccess, onClose }) {
         distance_meters: distance,
         selfie_url: urlData.publicUrl,
         status: 'HADIR',
+        reason: null,
       });
 
       if (insertError) {
@@ -220,10 +310,10 @@ export default function AttendanceScanner({ user, onSuccess, onClose }) {
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-slate-900/95 flex flex-col justify-between p-5 text-white">
+    <div className="fixed inset-0 z-50 bg-slate-900/95 flex flex-col justify-between p-5 text-white overflow-y-auto">
       {/* Header Modal */}
       <div className="flex items-center justify-between">
-        <h2 className="text-lg font-bold text-amber-400">Absensi QR & Lokasi</h2>
+        <h2 className="text-lg font-bold text-amber-400">Presensi Kehadiran</h2>
         <button
           onClick={onClose}
           className="px-3 py-1 bg-slate-800 rounded-lg text-sm text-gray-300"
@@ -233,26 +323,148 @@ export default function AttendanceScanner({ user, onSuccess, onClose }) {
       </div>
 
       {/* Konten Utama */}
-      <div className="my-auto flex flex-col items-center text-center">
+      <div className="my-auto flex flex-col items-center text-center py-4">
         {errorMsg && (
           <div className="mb-4 p-3 bg-red-500/20 border border-red-500 text-red-200 text-xs rounded-xl max-w-sm">
             {errorMsg}
           </div>
         )}
 
+        {/* Pilihan Awal Sebelum Scan QR */}
+        {step === 'CHOICE' && (
+          <div className="bg-slate-800 p-6 rounded-2xl w-full max-w-sm space-y-4">
+            <h3 className="text-base font-bold text-white">
+              Pilih Status Kehadiran
+            </h3>
+            <p className="text-xs text-slate-300 leading-relaxed">
+              Pilih <b>Hadir</b> untuk validasi GPS area TULT (maks. 100m) &
+              Scan QR, atau pilih <b>Izin / Sakit</b> jika berhalangan hadir.
+            </p>
+
+            <button
+              onClick={() => {
+                setErrorMsg('');
+                setStep('PERMISSION');
+              }}
+              className="w-full py-3.5 bg-amber-400 text-slate-900 font-bold text-sm rounded-xl flex items-center justify-center gap-2"
+            >
+              <span>📍</span> Hadir (Scan QR & Selfie)
+            </button>
+
+            <div className="grid grid-cols-2 gap-3 pt-1">
+              <button
+                onClick={() => openLeaveForm('IZIN')}
+                className="py-3 bg-blue-500/20 border border-blue-500/50 text-blue-200 font-semibold text-xs rounded-xl hover:bg-blue-500/30"
+              >
+                📝 Ajukan Izin
+              </button>
+              <button
+                onClick={() => openLeaveForm('SAKIT')}
+                className="py-3 bg-rose-500/20 border border-rose-500/50 text-rose-200 font-semibold text-xs rounded-xl hover:bg-rose-500/30"
+              >
+                🏥 Ajukan Sakit
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Form Pengajuan Izin / Sakit */}
+        {step === 'LEAVE_FORM' && (
+          <form
+            onSubmit={submitLeaveRequest}
+            className="bg-slate-800 p-6 rounded-2xl w-full max-w-sm space-y-4 text-left"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-bold text-amber-400">
+                Form Keterangan {leaveStatus === 'SAKIT' ? 'Sakit' : 'Izin'}
+              </h3>
+              <button
+                type="button"
+                onClick={() => {
+                  setErrorMsg('');
+                  setStep('CHOICE');
+                }}
+                className="text-xs text-slate-400 hover:text-white"
+              >
+                ← Kembali
+              </button>
+            </div>
+
+            <div>
+              <label className="block text-xs text-slate-300 mb-1">
+                Pilih Agenda / Rapat Aktif
+              </label>
+              {loadingEvents ? (
+                <p className="text-xs text-slate-400">Memuat agenda...</p>
+              ) : activeEvents.length === 0 ? (
+                <p className="text-xs text-rose-300 bg-rose-500/10 p-2.5 rounded-lg border border-rose-500/30">
+                  Belum ada agenda aktif yang dibuka oleh Admin saat ini.
+                </p>
+              ) : (
+                <select
+                  value={selectedEventId}
+                  onChange={(e) => setSelectedEventId(e.target.value)}
+                  className="w-full p-2.5 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white"
+                >
+                  {activeEvents.map((ev) => (
+                    <option key={ev.id} value={ev.id}>
+                      {ev.title}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+
+            <div>
+              <label className="block text-xs text-slate-300 mb-1">
+                Alasan / Keterangan {leaveStatus === 'SAKIT' ? 'Sakit' : 'Izin'}
+              </label>
+              <textarea
+                rows={3}
+                value={reason}
+                onChange={(e) => setReason(e.target.value)}
+                placeholder={
+                  leaveStatus === 'SAKIT'
+                    ? 'Contoh: Demam tinggi dan sedang istirahat di kos'
+                    : 'Contoh: Ada jadwal bimbingan skripsi / urusan keluarga'
+                }
+                className="w-full p-2.5 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white"
+              />
+            </div>
+
+            <button
+              type="submit"
+              disabled={activeEvents.length === 0}
+              className="w-full py-3 bg-amber-400 disabled:opacity-40 text-slate-900 font-bold text-sm rounded-xl"
+            >
+              Kirim Keterangan {leaveStatus === 'SAKIT' ? 'Sakit' : 'Izin'}
+            </button>
+          </form>
+        )}
+
+        {/* Validasi Lokasi & Kamera (Mode Hadir) */}
         {step === 'PERMISSION' && (
           <div className="bg-slate-800 p-6 rounded-2xl max-w-sm space-y-4">
             <div className="text-4xl">📍📷</div>
-            <h3 className="text-base font-bold">Izin Kamera & Lokasi Diperlukan</h3>
+            <h3 className="text-base font-bold">Validasi Lokasi & Kamera</h3>
             <p className="text-xs text-slate-300 leading-relaxed">
-              Sistem akan mengecek titik GPS kamu untuk memastikan berada di area
-              Mobile Communication Lab sebelum memindai QR Code.
+              Sistem akan mengunci titik GPS kamu (maksimal <b>100m</b> dari{' '}
+              <b>TULT</b>) sebelum memindai QR Code.
             </p>
             <button
               onClick={requestLocationAndStartScan}
               className="w-full py-3 bg-amber-400 text-slate-900 font-bold text-sm rounded-xl"
             >
-              Izinkan Lokasi & Mulai Scan
+              Izinkan & Mulai Scan QR
+            </button>
+            <button
+              onClick={() => {
+                setErrorMsg('');
+                setStep('CHOICE');
+              }}
+              className="w-full py-2 text-xs text-slate-400 hover:text-white"
+            >
+              ← Kembali ke Pilihan Status
             </button>
           </div>
         )}
@@ -260,8 +472,7 @@ export default function AttendanceScanner({ user, onSuccess, onClose }) {
         {step === 'SCAN_QR' && (
           <div className="w-full max-w-sm space-y-3">
             <p className="text-xs text-amber-300">
-              GPS Terkunci ({coords?.lat.toFixed(5)}, {coords?.lng.toFixed(5)}) •
-              Arahkan kamera ke QR Absen
+              GPS Valid ({distance}m dari TULT) • Arahkan kamera ke QR Absen
             </p>
             <div
               id="qr-reader"
@@ -273,7 +484,7 @@ export default function AttendanceScanner({ user, onSuccess, onClose }) {
         {step === 'SELFIE' && (
           <div className="w-full max-w-sm space-y-4">
             <div className="bg-emerald-500/20 border border-emerald-500 p-2.5 rounded-xl text-xs text-emerald-200">
-              ✓ Lokasi valid ({Math.round(distance)}m dari titik lab) untuk{' '}
+              ✓ Lokasi valid ({distance}m dari TULT) untuk{' '}
               <b>{matchedEvent?.title}</b>
             </div>
             <p className="text-xs text-slate-300">
@@ -297,17 +508,19 @@ export default function AttendanceScanner({ user, onSuccess, onClose }) {
 
         {step === 'SUBMITTING' && (
           <p className="text-sm text-amber-400 animate-pulse">
-            Mengunggah verifikasi selfie & mencatat kehadiran...
+            Menyimpan data kehadiran...
           </p>
         )}
 
         {step === 'DONE' && (
           <div className="bg-slate-800 p-6 rounded-2xl max-w-sm space-y-4">
             <div className="text-4xl">✅</div>
-            <h3 className="text-lg font-bold text-emerald-400">Absensi Berhasil!</h3>
+            <h3 className="text-lg font-bold text-emerald-400">
+              Presensi Tercatat!
+            </h3>
             <p className="text-xs text-slate-300">
-              Kehadiran kamu di <b>{matchedEvent?.title}</b> telah tercatat secara
-              realtime.
+              Status kehadiran kamu pada <b>{matchedEvent?.title}</b> telah
+              tersimpan secara realtime.
             </p>
             <button
               onClick={onClose}
@@ -320,7 +533,7 @@ export default function AttendanceScanner({ user, onSuccess, onClose }) {
       </div>
 
       <div className="text-center text-[11px] text-slate-400">
-        MobcomApps • Anti-Fake GPS & Live Camera Verification
+        MobcomApps • TULT Geofencing (Max 100m) & Live Verification
       </div>
     </div>
   );
