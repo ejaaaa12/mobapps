@@ -12,14 +12,26 @@ import { Html5Qrcode } from 'html5-qrcode';
 import { supabase } from '../lib/supabase';
 
 /* -------------------------------------------------------------------- */
-/*  Konstanta Lokasi Terkunci: Telkom University Landmark Tower (TULT)  */
+/*  Konstanta 2 Lokasi Terkunci: TULT & Universitas Telkom              */
 /* -------------------------------------------------------------------- */
 
-const TULT_LOCATION = {
-  name: 'Telkom University Landmark Tower (TULT)',
-  lat: -6.969282,
-  lng: 107.628157,
-  maxRadiusMeters: 100, // Terkunci maksimal 100 meter untuk User & Admin
+const ALLOWED_LOCATIONS = {
+  TULT: {
+    key: 'TULT',
+    shortName: 'TULT',
+    name: 'Telkom University Landmark Tower (TULT)',
+    lat: -6.969282,
+    lng: 107.628157,
+    maxRadiusMeters: 100, // Radius ketat 100m untuk area gedung TULT
+  },
+  TELKOM_UNIV: {
+    key: 'TELKOM_UNIV',
+    shortName: 'Universitas Telkom',
+    name: 'Universitas Telkom (Area Kampus)',
+    lat: -6.9734163,
+    lng: 107.630406,
+    maxRadiusMeters: 500, // Radius 500m mencakup seluruh area kampus Tel-U
+  },
 };
 
 function calculateDistanceMeters(lat1, lon1, lat2, lon2) {
@@ -34,15 +46,51 @@ function calculateDistanceMeters(lat1, lon1, lat2, lon2) {
   return R * (2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)));
 }
 
-function checkDistanceFromTULT(lat, lng) {
+function getLocationInfoFromCoords(targetLat, targetLng, customRadius) {
+  if (!targetLat || !targetLng) {
+    return ALLOWED_LOCATIONS.TULT;
+  }
+  const distToTelU = calculateDistanceMeters(
+    targetLat,
+    targetLng,
+    ALLOWED_LOCATIONS.TELKOM_UNIV.lat,
+    ALLOWED_LOCATIONS.TELKOM_UNIV.lng
+  );
+  if (distToTelU < 100) {
+    return {
+      ...ALLOWED_LOCATIONS.TELKOM_UNIV,
+      maxRadiusMeters: customRadius || ALLOWED_LOCATIONS.TELKOM_UNIV.maxRadiusMeters,
+    };
+  }
+  return {
+    ...ALLOWED_LOCATIONS.TULT,
+    maxRadiusMeters: customRadius || ALLOWED_LOCATIONS.TULT.maxRadiusMeters,
+  };
+}
+
+function checkDistanceFromLocation(userLat, userLng, locationObj) {
+  const target = locationObj || ALLOWED_LOCATIONS.TULT;
   const distance = Math.round(
-    calculateDistanceMeters(lat, lng, TULT_LOCATION.lat, TULT_LOCATION.lng)
+    calculateDistanceMeters(userLat, userLng, target.lat, target.lng)
   );
   return {
     distance,
-    isAllowed: distance <= TULT_LOCATION.maxRadiusMeters,
-    maxRadius: TULT_LOCATION.maxRadiusMeters,
+    isAllowed: distance <= target.maxRadiusMeters,
+    maxRadius: target.maxRadiusMeters,
+    locationName: target.shortName,
+    fullLocationName: target.name,
   };
+}
+
+function checkWithinAnyAllowedLocation(userLat, userLng) {
+  const checkTult = checkDistanceFromLocation(userLat, userLng, ALLOWED_LOCATIONS.TULT);
+  const checkTelU = checkDistanceFromLocation(userLat, userLng, ALLOWED_LOCATIONS.TELKOM_UNIV);
+
+  if (checkTult.isAllowed) return checkTult;
+  if (checkTelU.isAllowed) return checkTelU;
+
+  // Kembalikan titik terdekat untuk informasi pesan error
+  return checkTult.distance <= checkTelU.distance ? checkTult : checkTelU;
 }
 
 /* -------------------------------------------------------------------- */
@@ -570,7 +618,7 @@ function LoginScreen({ onLoginSuccess }) {
 }
 
 /* -------------------------------------------------------------------- */
-/*  Komponen Presensi Asisten (Hadir / Izin / Sakit + Open Gate + 100m)  */
+/*  Komponen Presensi Asisten (Hadir / Izin / Sakit + 2 Lokasi Kampus)  */
 /* -------------------------------------------------------------------- */
 
 function AsistenScan({ user, events, onBack, onAttendanceSuccess }) {
@@ -578,6 +626,7 @@ function AsistenScan({ user, events, onBack, onAttendanceSuccess }) {
   const [step, setStep] = useState('CHOICE');
   const [coords, setCoords] = useState(null);
   const [distance, setDistance] = useState(0);
+  const [matchedLocationName, setMatchedLocationName] = useState('TULT');
   const [matchedEvent, setMatchedEvent] = useState(null);
   const [errorMsg, setErrorMsg] = useState('');
 
@@ -652,7 +701,17 @@ function AsistenScan({ user, events, onBack, onAttendanceSuccess }) {
     if (navigator.geolocation) {
       navigator.geolocation.getCurrentPosition(
         (pos) => {
-          const check = checkDistanceFromTULT(pos.coords.latitude, pos.coords.longitude);
+          const chosenEvent = events.find((ev) => ev.id === selectedEventId);
+          const eventLoc = getLocationInfoFromCoords(
+            chosenEvent?.target_lat,
+            chosenEvent?.target_lng,
+            chosenEvent?.radius_meters
+          );
+          const check = checkDistanceFromLocation(
+            pos.coords.latitude,
+            pos.coords.longitude,
+            eventLoc
+          );
           saveLeave(pos.coords.latitude, pos.coords.longitude, check.distance);
         },
         () => saveLeave(null, null, null),
@@ -674,17 +733,18 @@ function AsistenScan({ user, events, onBack, onAttendanceSuccess }) {
       (pos) => {
         const userLat = pos.coords.latitude;
         const userLng = pos.coords.longitude;
-        const { distance: dist, isAllowed, maxRadius } = checkDistanceFromTULT(userLat, userLng);
+        const initialCheck = checkWithinAnyAllowedLocation(userLat, userLng);
 
-        if (!isAllowed) {
+        if (!initialCheck.isAllowed) {
           setErrorMsg(
-            `Lokasi di luar jangkauan! Jarak kamu ${dist}m dari ${TULT_LOCATION.name} (maksimal ${maxRadius}m).`
+            `Lokasi di luar area kampus! Jarak kamu ${initialCheck.distance}m dari ${initialCheck.fullLocationName} (maksimal ${initialCheck.maxRadius}m).`
           );
           return;
         }
 
         setCoords({ lat: userLat, lng: userLng });
-        setDistance(dist);
+        setDistance(initialCheck.distance);
+        setMatchedLocationName(initialCheck.locationName);
         setStep('SCAN_QR');
       },
       () => {
@@ -739,7 +799,6 @@ function AsistenScan({ user, events, onBack, onAttendanceSuccess }) {
       const gateOpen = new Date(event.event_date);
       const gateClose = new Date(event.qr_expires_at);
 
-      // Validasi Rentang Waktu Open Gate QR
       if (now < gateOpen) {
         setErrorMsg(
           `Absensi belum dibuka! Open gate untuk "${event.title}" dimulai pukul ${formatJamWIB(event.event_date)}.`
@@ -756,21 +815,28 @@ function AsistenScan({ user, events, onBack, onAttendanceSuccess }) {
         return;
       }
 
-      // Kunci validasi jarak 100m terhadap titik TULT
-      const { distance: dist, isAllowed, maxRadius } = checkDistanceFromTULT(
+      // Validasi jarak sesuai lokasi spesifik yang dikunci Admin pada event ini (TULT 100m / Universitas Telkom 500m)
+      const eventLocation = getLocationInfoFromCoords(
+        event.target_lat,
+        event.target_lng,
+        event.radius_meters
+      );
+      const { distance: dist, isAllowed, maxRadius, locationName } = checkDistanceFromLocation(
         coords.lat,
-        coords.lng
+        coords.lng,
+        eventLocation
       );
 
       if (!isAllowed) {
         setErrorMsg(
-          `Kamu di luar area TULT (${dist}m dari TULT, maksimal ${maxRadius}m).`
+          `Kamu berada di luar area acara! Jarak kamu ${dist}m dari ${eventLocation.name} (maksimal ${maxRadius}m).`
         );
         setStep('PERMISSION');
         return;
       }
 
       setDistance(dist);
+      setMatchedLocationName(locationName);
       setMatchedEvent(event);
       setStep('SELFIE');
     } catch {
@@ -865,7 +931,7 @@ function AsistenScan({ user, events, onBack, onAttendanceSuccess }) {
           <div className="bg-neutral-800 p-6 rounded-2xl space-y-4 w-full">
             <h3 className="text-base font-bold text-white">Pilih Status Kehadiran</h3>
             <p className="text-xs text-neutral-300 leading-relaxed">
-              Pilih <b>Hadir</b> jika berada di area <b>TULT (maks. 100m)</b> pada jam Open Gate untuk scan QR, atau pilih <b>Izin / Sakit</b> jika tidak dapat hadir.
+              Pilih <b>Hadir</b> jika berada di area <b>TULT</b> atau <b>Kampus Universitas Telkom</b> pada jam Open Gate, atau pilih <b>Izin / Sakit</b> jika berhalangan hadir.
             </p>
 
             <button
@@ -968,7 +1034,7 @@ function AsistenScan({ user, events, onBack, onAttendanceSuccess }) {
             <div className="text-4xl">📍📷</div>
             <h3 className="text-base font-bold">Validasi Lokasi &amp; Kamera</h3>
             <p className="text-xs text-neutral-300 leading-relaxed">
-              Izinkan akses GPS dan Kamera untuk memastikan kamu berada maksimal <b>100m dari Telkom University Landmark Tower (TULT)</b>.
+              Izinkan akses GPS dan Kamera untuk memverifikasi keberadaan kamu di area <b>TULT</b> atau <b>Universitas Telkom</b>.
             </p>
             <button onClick={requestLocationAndStartScan} className="w-full py-3 bg-yellow-400 text-neutral-900 font-bold text-sm rounded-xl">
               Izinkan &amp; Mulai Scan QR
@@ -988,7 +1054,7 @@ function AsistenScan({ user, events, onBack, onAttendanceSuccess }) {
         {step === 'SCAN_QR' && (
           <div className="w-full space-y-3">
             <p className="text-xs text-yellow-400">
-              GPS Valid ({distance}m dari TULT)
+              GPS Terkunci ({distance}m dari {matchedLocationName})
             </p>
             <div id="qr-reader" className="w-full rounded-2xl overflow-hidden border-2 border-yellow-400" />
             <p className="text-xs text-neutral-400">Arahkan kamera ke QR Code rapat yang ditampilkan Admin</p>
@@ -998,7 +1064,7 @@ function AsistenScan({ user, events, onBack, onAttendanceSuccess }) {
         {step === 'SELFIE' && (
           <div className="w-full space-y-4">
             <div className="bg-emerald-500/20 border border-emerald-500 p-2.5 rounded-xl text-xs text-emerald-200">
-              ✓ Lokasi &amp; Open Gate valid ({distance}m dari TULT) &middot; <b>{matchedEvent?.title}</b>
+              ✓ Lokasi &amp; Open Gate valid ({distance}m dari {matchedLocationName}) &middot; <b>{matchedEvent?.title}</b>
             </div>
             <video ref={videoRef} autoPlay playsInline className="w-56 h-56 mx-auto rounded-full object-cover border-4 border-yellow-400 scale-x-[-1]" />
             <canvas ref={canvasRef} className="hidden" />
@@ -1317,9 +1383,15 @@ function AsistenApp({ user, onUpdateUser, events, myAttendances, onRefreshData, 
                 {nearest ? (
                   <>
                     <p className="font-bold text-neutral-900 text-sm mb-1">{nearest.title}</p>
-                    <div className="flex items-start gap-2 text-xs text-neutral-600 mb-3">
+                    <div className="flex items-start gap-2 text-xs text-neutral-600 mb-1">
                       <Calendar size={14} className="mt-0.5 text-yellow-500 shrink-0" />
                       <span>{formatRentangGate(nearest.event_date, nearest.qr_expires_at)}</span>
+                    </div>
+                    <div className="flex items-start gap-2 text-xs text-neutral-500 mb-3">
+                      <MapPin size={14} className="mt-0.5 text-yellow-600 shrink-0" />
+                      <span>
+                        {getLocationInfoFromCoords(nearest.target_lat, nearest.target_lng, nearest.radius_meters).name}
+                      </span>
                     </div>
                   </>
                 ) : (
@@ -1352,6 +1424,7 @@ function AsistenApp({ user, onUpdateUser, events, myAttendances, onRefreshData, 
             {events.length === 0 && <p className="text-center text-sm text-neutral-400 py-10">Belum ada rapat dijadwalkan.</p>}
             {events.map((ev) => {
               const { day, month } = badgeParts(ev.event_date);
+              const evLoc = getLocationInfoFromCoords(ev.target_lat, ev.target_lng, ev.radius_meters);
               return (
                 <div key={ev.id} className="flex items-center gap-4 bg-white border border-neutral-200 rounded-2xl p-4">
                   <div className="flex flex-col items-center justify-center bg-yellow-100 text-neutral-900 rounded-xl w-14 h-14 shrink-0">
@@ -1362,6 +1435,9 @@ function AsistenApp({ user, onUpdateUser, events, myAttendances, onRefreshData, 
                     <p className="font-semibold text-neutral-900 text-sm">{ev.title}</p>
                     <p className="text-xs text-neutral-500 mt-0.5">
                       Open Gate: {formatRentangGate(ev.event_date, ev.qr_expires_at)}
+                    </p>
+                    <p className="text-[11px] text-amber-700 font-medium mt-0.5">
+                      Lokasi: {evLoc.shortName} (Maks. {evLoc.maxRadiusMeters}m)
                     </p>
                     {ev.description && <p className="text-xs text-neutral-400 mt-0.5">{ev.description}</p>}
                   </div>
@@ -1413,13 +1489,14 @@ function AsistenApp({ user, onUpdateUser, events, myAttendances, onRefreshData, 
 }
 
 /* -------------------------------------------------------------------- */
-/*  Admin App (Durasi Open Gate QR, Kunci 100m TULT, Hapus Event, Modal) */
+/*  Admin App (2 Pilihan Lokasi: TULT & Telkom University, Open Gate)    */
 /* -------------------------------------------------------------------- */
 
 function AdminApp({ user, events, liveAttendances, onRefreshData, onSwitchMode, onLogout }) {
   const todayStr = new Date().toISOString().split('T')[0];
 
   const [view, setView] = useState('dashboard');
+  const [selectedLocationKey, setSelectedLocationKey] = useState('TULT'); // 'TULT' | 'TELKOM_UNIV'
   const [judul, setJudul] = useState('Pleno 1: BAHAS OPEN RECRUITMENT');
   const [tanggal, setTanggal] = useState(todayStr);
   const [waktuMulai, setWaktuMulai] = useState('18:30');
@@ -1434,8 +1511,13 @@ function AdminApp({ user, events, liveAttendances, onRefreshData, onSwitchMode, 
 
   const activeEvent = events[0] || null;
   const activeGateStatus = getGateStatus(activeEvent);
+  const activeEventLoc = getLocationInfoFromCoords(
+    activeEvent?.target_lat,
+    activeEvent?.target_lng,
+    activeEvent?.radius_meters
+  );
 
-  // Buat Event & Generate QR dengan Durasi Open Gate + Kunci 100m TULT
+  // Buat Event & Generate QR sesuai Lokasi Terpilih (TULT 100m / Universitas Telkom 500m)
   const handleCreateEvent = async () => {
     setAdminError('');
     if (!judul.trim() || !tanggal || !waktuMulai || !waktuSelesai) {
@@ -1456,17 +1538,22 @@ function AdminApp({ user, events, liveAttendances, onRefreshData, onSwitchMode, 
       return;
     }
 
+    const targetLoc = ALLOWED_LOCATIONS[selectedLocationKey] || ALLOWED_LOCATIONS.TULT;
     setSavingEvent(true);
 
     navigator.geolocation.getCurrentPosition(
       async (pos) => {
         const adminLat = pos.coords.latitude;
         const adminLng = pos.coords.longitude;
-        const { distance, isAllowed, maxRadius } = checkDistanceFromTULT(adminLat, adminLng);
+        const { distance, isAllowed, maxRadius } = checkDistanceFromLocation(
+          adminLat,
+          adminLng,
+          targetLoc
+        );
 
         if (!isAllowed) {
           setAdminError(
-            `Gagal membuat QR! Posisi Admin berada ${distance}m dari ${TULT_LOCATION.name}. Admin hanya bisa membuat QR maksimal ${maxRadius}m dari TULT.`
+            `Gagal membuat QR! Posisi Admin berada ${distance}m dari ${targetLoc.name}. Untuk lokasi ${targetLoc.shortName}, Admin wajib berada maksimal ${maxRadius}m dari titik lokasi.`
           );
           setSavingEvent(false);
           return;
@@ -1481,9 +1568,9 @@ function AdminApp({ user, events, liveAttendances, onRefreshData, onSwitchMode, 
           qr_expires_at: endGate.toISOString(),
           created_by: user.id,
           qr_token: qrToken,
-          target_lat: TULT_LOCATION.lat,
-          target_lng: TULT_LOCATION.lng,
-          radius_meters: TULT_LOCATION.maxRadiusMeters,
+          target_lat: targetLoc.lat,
+          target_lng: targetLoc.lng,
+          radius_meters: targetLoc.maxRadiusMeters,
         });
 
         setSavingEvent(false);
@@ -1497,7 +1584,7 @@ function AdminApp({ user, events, liveAttendances, onRefreshData, onSwitchMode, 
         setView('qrRapat');
       },
       () => {
-        setAdminError('Aktifkan izin lokasi GPS di browser untuk memverifikasi lokasi Admin di area TULT!');
+        setAdminError(`Aktifkan izin lokasi GPS di browser untuk memverifikasi lokasi Admin di area ${targetLoc.shortName}!`);
         setSavingEvent(false);
       },
       { enableHighAccuracy: true, timeout: 10000 }
@@ -1562,6 +1649,9 @@ function AdminApp({ user, events, liveAttendances, onRefreshData, onSwitchMode, 
                     <p className="text-xs text-neutral-500 mt-0.5">
                       {formatRentangGate(activeEvent.event_date, activeEvent.qr_expires_at)}
                     </p>
+                    <p className="text-[11px] text-neutral-500 mt-0.5">
+                      Lokasi: <b>{activeEventLoc.shortName}</b> (Radius {activeEventLoc.maxRadiusMeters}m)
+                    </p>
                     <span
                       className={`inline-block mt-2 mb-3 text-[11px] font-semibold px-2.5 py-0.5 rounded-full ${
                         activeGateStatus.tone === 'green'
@@ -1616,35 +1706,41 @@ function AdminApp({ user, events, liveAttendances, onRefreshData, onSwitchMode, 
                     Belum ada event tersimpan.
                   </p>
                 ) : (
-                  events.map((ev, index) => (
-                    <div
-                      key={ev.id}
-                      className="flex items-center justify-between bg-white border border-neutral-200 rounded-xl p-3.5"
-                    >
-                      <div className="pr-3">
-                        <div className="flex items-center gap-1.5">
-                          <p className="text-sm font-bold text-neutral-900">{ev.title}</p>
-                          {index === 0 && (
-                            <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-yellow-100 text-yellow-800">
-                              Terbaru
-                            </span>
-                          )}
-                        </div>
-                        <p className="text-[11px] text-neutral-500 mt-0.5">
-                          {formatRentangGate(ev.event_date, ev.qr_expires_at)}
-                        </p>
-                      </div>
-
-                      <button
-                        onClick={() => handleDeleteEvent(ev)}
-                        disabled={deletingEventId === ev.id}
-                        className="p-2 rounded-lg text-red-500 hover:bg-red-50 border border-red-100 transition shrink-0"
-                        title="Hapus Event Ini"
+                  events.map((ev, index) => {
+                    const evLoc = getLocationInfoFromCoords(ev.target_lat, ev.target_lng, ev.radius_meters);
+                    return (
+                      <div
+                        key={ev.id}
+                        className="flex items-center justify-between bg-white border border-neutral-200 rounded-xl p-3.5"
                       >
-                        <Trash2 size={16} />
-                      </button>
-                    </div>
-                  ))
+                        <div className="pr-3">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <p className="text-sm font-bold text-neutral-900">{ev.title}</p>
+                            {index === 0 && (
+                              <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-yellow-100 text-yellow-800">
+                                Terbaru
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-[11px] text-neutral-500 mt-0.5">
+                            {formatRentangGate(ev.event_date, ev.qr_expires_at)}
+                          </p>
+                          <p className="text-[11px] text-amber-700 font-medium">
+                            {evLoc.shortName} · Maks. {evLoc.maxRadiusMeters}m
+                          </p>
+                        </div>
+
+                        <button
+                          onClick={() => handleDeleteEvent(ev)}
+                          disabled={deletingEventId === ev.id}
+                          className="p-2 rounded-lg text-red-500 hover:bg-red-50 border border-red-100 transition shrink-0"
+                          title="Hapus Event Ini"
+                        >
+                          <Trash2 size={16} />
+                        </button>
+                      </div>
+                    );
+                  })
                 )}
               </div>
             </div>
@@ -1655,18 +1751,64 @@ function AdminApp({ user, events, liveAttendances, onRefreshData, onSwitchMode, 
           <div>
             <TopBar title="Buat Jadwal Rapat" onBack={() => setView('dashboard')} />
             <div className="px-5 py-5 space-y-4">
-              <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 flex items-start gap-2">
-                <MapPin size={16} className="text-amber-600 shrink-0 mt-0.5" />
-                <span>
-                  Titik lokasi dikunci ke <b>Telkom University Landmark Tower (TULT)</b> (maks. <b>100m</b>). QR hanya bisa di-scan selama rentang <b>Open Gate</b> yang ditentukan.
-                </span>
-              </div>
-
               {adminError && (
                 <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700 font-medium">
                   {adminError}
                 </div>
               )}
+
+              {/* Pilih Lokasi Terkunci: TULT atau Universitas Telkom */}
+              <div>
+                <label className="text-xs font-semibold text-neutral-600 block mb-1.5">
+                  Pilih Lokasi Acara / Rapat
+                </label>
+                <div className="grid grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedLocationKey('TULT');
+                      setAdminError('');
+                    }}
+                    className={`p-3 rounded-xl border text-left transition ${
+                      selectedLocationKey === 'TULT'
+                        ? 'border-neutral-900 bg-yellow-50 ring-1 ring-neutral-900'
+                        : 'border-neutral-200 bg-white hover:bg-neutral-50'
+                    }`}
+                  >
+                    <p className="text-xs font-bold text-neutral-900 flex items-center gap-1">
+                      <MapPin size={13} className="text-yellow-600 shrink-0" /> TULT
+                    </p>
+                    <p className="text-[11px] text-neutral-500 mt-1">
+                      Radius maks. <b>100m</b>
+                    </p>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedLocationKey('TELKOM_UNIV');
+                      setAdminError('');
+                    }}
+                    className={`p-3 rounded-xl border text-left transition ${
+                      selectedLocationKey === 'TELKOM_UNIV'
+                        ? 'border-neutral-900 bg-yellow-50 ring-1 ring-neutral-900'
+                        : 'border-neutral-200 bg-white hover:bg-neutral-50'
+                    }`}
+                  >
+                    <p className="text-xs font-bold text-neutral-900 flex items-center gap-1">
+                      <MapPin size={13} className="text-yellow-600 shrink-0" /> Univ. Telkom
+                    </p>
+                    <p className="text-[11px] text-neutral-500 mt-1">
+                      Radius maks. <b>500m</b>
+                    </p>
+                  </button>
+                </div>
+                <p className="text-[11px] text-neutral-500 mt-1.5">
+                  Admin maupun Asisten wajib berada dalam radius{' '}
+                  <b>{ALLOWED_LOCATIONS[selectedLocationKey].maxRadiusMeters}m</b> dari{' '}
+                  <b>{ALLOWED_LOCATIONS[selectedLocationKey].name}</b>.
+                </p>
+              </div>
 
               <div>
                 <label className="text-xs font-semibold text-neutral-600 block mb-1">Judul Rapat</label>
@@ -1690,15 +1832,6 @@ function AdminApp({ user, events, liveAttendances, onRefreshData, onSwitchMode, 
               </div>
 
               <div>
-                <label className="text-xs font-semibold text-neutral-600 block mb-1">Radius Terkunci (TULT)</label>
-                <input
-                  value="100 Meter (Telkom University Landmark Tower)"
-                  disabled
-                  className="w-full border border-neutral-200 rounded-xl px-4 py-3 text-xs bg-neutral-100 text-neutral-600 font-semibold"
-                />
-              </div>
-
-              <div>
                 <label className="text-xs font-semibold text-neutral-600 block mb-1">Deskripsi</label>
                 <textarea value={deskripsi} onChange={(e) => setDeskripsi(e.target.value)} rows={2} placeholder="Catatan agenda rapat..." className="w-full border border-neutral-200 rounded-xl px-4 py-3 text-sm bg-white" />
               </div>
@@ -1708,7 +1841,9 @@ function AdminApp({ user, events, liveAttendances, onRefreshData, onSwitchMode, 
                 disabled={savingEvent}
                 className="w-full bg-yellow-400 text-neutral-900 font-bold py-3.5 rounded-xl text-sm disabled:opacity-50"
               >
-                {savingEvent ? 'Memverifikasi GPS TULT & Membuat QR...' : 'Simpan Jadwal & Generate QR'}
+                {savingEvent
+                  ? `Memverifikasi GPS ${ALLOWED_LOCATIONS[selectedLocationKey].shortName}...`
+                  : 'Simpan Jadwal & Generate QR'}
               </button>
             </div>
           </div>
@@ -1741,7 +1876,7 @@ function AdminApp({ user, events, liveAttendances, onRefreshData, onSwitchMode, 
                   </div>
 
                   <p className="text-[11px] text-neutral-500">
-                    Geofencing Terkunci: Maksimal 100m dari TULT
+                    Geofencing Terkunci: Maksimal {activeEventLoc.maxRadiusMeters}m dari {activeEventLoc.shortName}
                   </p>
 
                   <button
@@ -1764,7 +1899,7 @@ function AdminApp({ user, events, liveAttendances, onRefreshData, onSwitchMode, 
             <TopBar title="Laporan Absensi Realtime" onBack={() => setView('dashboard')} />
             <div className="px-5 py-4 space-y-3">
               <p className="text-[11px] text-neutral-500">
-                Ketuk kartu asisten untuk melihat detail foto selfie, keterangan izin/sakit, dan jarak lokasi dari TULT.
+                Ketuk kartu asisten untuk melihat detail foto selfie, keterangan izin/sakit, dan jarak lokasi acara.
               </p>
 
               {liveAttendances.length === 0 && (
@@ -1772,9 +1907,14 @@ function AdminApp({ user, events, liveAttendances, onRefreshData, onSwitchMode, 
               )}
 
               {liveAttendances.map((item) => {
-                const distFromTult =
+                const evLoc = getLocationInfoFromCoords(
+                  item.events?.target_lat,
+                  item.events?.target_lng,
+                  item.events?.radius_meters
+                );
+                const distFromLoc =
                   item.user_lat && item.user_lng
-                    ? checkDistanceFromTULT(item.user_lat, item.user_lng).distance
+                    ? checkDistanceFromLocation(item.user_lat, item.user_lng, evLoc).distance
                     : item.distance_meters !== null && item.distance_meters !== undefined
                     ? Math.round(item.distance_meters)
                     : null;
@@ -1783,7 +1923,13 @@ function AdminApp({ user, events, liveAttendances, onRefreshData, onSwitchMode, 
                   <button
                     key={item.id}
                     type="button"
-                    onClick={() => setSelectedAttendance({ ...item, computedDistTult: distFromTult })}
+                    onClick={() =>
+                      setSelectedAttendance({
+                        ...item,
+                        computedDist: distFromLoc,
+                        locationShortName: evLoc.shortName,
+                      })
+                    }
                     className="w-full text-left flex items-center justify-between bg-white border border-neutral-200 hover:border-yellow-400 rounded-xl p-3 transition shadow-sm"
                   >
                     <div className="flex items-center gap-3">
@@ -1804,7 +1950,7 @@ function AdminApp({ user, events, liveAttendances, onRefreshData, onSwitchMode, 
                         </p>
                         <p className="text-[11px] text-neutral-500">
                           Divisi {item.users?.asisten_divisi}
-                          {distFromTult !== null ? ` · Jarak ${distFromTult}m dari TULT` : ''}
+                          {distFromLoc !== null ? ` · Jarak ${distFromLoc}m dari ${evLoc.shortName}` : ''}
                         </p>
                       </div>
                     </div>
@@ -1819,7 +1965,7 @@ function AdminApp({ user, events, liveAttendances, onRefreshData, onSwitchMode, 
         )}
       </div>
 
-      {/* Modal Detail Foto & Jarak dari TULT */}
+      {/* Modal Detail Foto & Jarak */}
       {selectedAttendance && (
         <div
           className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4"
@@ -1876,10 +2022,10 @@ function AdminApp({ user, events, liveAttendances, onRefreshData, onSwitchMode, 
               </div>
 
               <div className="flex items-center justify-between">
-                <span className="text-neutral-500">Jarak dari TULT</span>
+                <span className="text-neutral-500">Jarak dari {selectedAttendance.locationShortName}</span>
                 <span className="font-bold text-neutral-900">
-                  {selectedAttendance.computedDistTult !== null
-                    ? `${selectedAttendance.computedDistTult} meter`
+                  {selectedAttendance.computedDist !== null
+                    ? `${selectedAttendance.computedDist} meter`
                     : 'Tidak tercatat'}
                 </span>
               </div>
@@ -1953,7 +2099,7 @@ export default function MobcomApp() {
 
     const { data: attData } = await supabase
       .from('attendances')
-      .select('*, users(nama, kode_asisten, nim, asisten_divisi), events(title)')
+      .select('*, users(nama, kode_asisten, nim, asisten_divisi), events(title, target_lat, target_lng, radius_meters)')
       .order('scan_time', { ascending: false });
     if (attData) {
       setLiveAttendances(attData);
